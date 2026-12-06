@@ -1,0 +1,69 @@
+# osv-scan -- dependency vulnerabilities (OSV-Scanner) for go.mod / go.sum.
+#
+# Runs only on a pull request that touches a dependency file, once a week for advisories that
+# land against unchanged pins, and by hand. Never on every push (CI minutes are a budget).
+# Fails on a FIXABLE vulnerability scored HIGH (CVSS >= 7.0) or CRITICAL; unscored counts as
+# unknown and fails; findings with no fix yet are printed as notices only.
+#
+# The scanner binary is pinned and checked against the sha256 of the project's own release
+# sums (osv-scanner_SHA256SUMS, v2.7.1). Bump the version and both sums together.
+name: osv-scan
+
+on:
+  pull_request:
+    paths:
+      - go.mod
+      - go.sum
+      - .github/workflows/osv-scan.yaml
+      - .github/scripts/osv_gate.py
+  schedule:
+    - cron: "37 4 * * 1"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: osv-scan-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'pull_request' || (github.event.action != 'ready_for_review' && !github.event.pull_request.draft) }}
+
+jobs:
+  osv-scan:
+    name: OSV-Scanner
+    # GitHub-hosted on purpose: this repository is public, so its jobs never run on a
+    # self-hosted pool (a fork pull request could aim its own workflow at it).
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install osv-scanner (pinned and checksummed)
+        env:
+          OSV_VERSION: "2.7.1"
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) plat=amd64; sha256=fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8 ;;
+            aarch64|arm64) plat=arm64; sha256=983d22fbad9724514e3fcc6acc83b5fa64c5ffa6b0d9f510028f22c1b223ff81 ;;
+            *) echo "::error::unsupported runner arch: $(uname -m)"; exit 1 ;;
+          esac
+          tmp="$(mktemp -d)"
+          curl -sSLf -o "$tmp/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_linux_${plat}"
+          echo "${sha256}  $tmp/osv-scanner" | sha256sum -c -
+          chmod +x "$tmp/osv-scanner"
+          echo "$tmp" >> "$GITHUB_PATH"
+
+      - name: Scan and gate
+        run: |
+          set -uo pipefail
+          report="${RUNNER_TEMP}/osv-report.json"
+          # exit 1 means vulnerabilities were found: the gate decides, so capture the code.
+          rc=0
+          osv-scanner scan source -r --allow-no-lockfiles --format json . > "$report" || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+            echo "::error::osv-scanner failed with exit $rc"; exit 1
+          fi
+          python3 .github/scripts/osv_gate.py "$report"
